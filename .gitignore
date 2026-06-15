@@ -1,0 +1,7 @@
+events.db
+events.db-wal
+events.db-shm
+*.db
+*.db-wal
+*.db-shm
+/bin/
