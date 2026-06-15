@@ -30,29 +30,21 @@ Or one command: `./scripts/demo.sh`. Tests: `go test ./... -v`.
 
 ## Architecture
 
-```
-producer ── POST /events ──> [validate] ──> [SQLite insert, fsync] ──> 202 ack
-                                                  │
-                                   (seq = arrival order, id UNIQUE)
-                                                  │
-                              dispatcher: SELECT pending ORDER BY seq
-                                                  │ hash(user_id) % N
-                          ┌──────────┬──────────┬──────────┐
-                       shard 0    shard 1    ...      shard N-1     (FIFO chans,
-                          │          │                   │           1 goroutine each)
-                          └── POST downstream, retry w/ backoff ──> mark delivered
-```
+![Linkrunner architecture](linkrunner.png)
 
-- **Ingest** (`POST /events`): validate → `INSERT ... ON CONFLICT(id) DO NOTHING`
-  → ack. `202` = newly persisted, `200` = duplicate id (idempotent producer
-  retries), `400` = invalid, `500` = persistence failed (producer must retry).
-- **Forwarder**: a dispatcher reads `pending` rows in `seq` order and routes
-  each to `hash(user_id) % shards`. Each shard is a single goroutine consuming
-  a FIFO channel, retrying each event with capped exponential backoff + jitter
-  until the downstream accepts it, then marking it `delivered`.
-- **Shutdown** (SIGTERM/SIGINT): stop accepting → drain in-flight HTTP →
-  cancel forwarder. Anything undelivered stays `pending` on disk and resumes
-  on the next start. Recovery is just "start the dispatcher".
+Ingest and delivery are two isolated paths in one process. The producer
+`POST`s an event; the handler validates it, fsyncs an `INSERT` into SQLite
+(WAL, `synchronous=FULL`), and returns **202 Accepted** — meaning the event
+is durably queued, not yet delivered. The producer never waits on the flaky
+downstream. A background dispatcher reads `pending` rows in `seq` order,
+routes each to `hash(user_id) % N` shard workers (one goroutine + FIFO channel
+per shard), and retries with capped exponential backoff until the downstream
+returns 2xx, then marks the row `delivered`. SQLite is the buffer: downstream
+slowness or outages only grow the backlog; ingest stays fast.
+
+`202` = newly persisted · `200` = duplicate `id` (idempotent retry) ·
+`400` = invalid · `500` = disk failure (producer must retry). On shutdown,
+undelivered rows stay `pending` on disk and resume on the next start.
 
 ## Project layout
 
